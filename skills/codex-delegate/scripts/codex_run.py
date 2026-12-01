@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-from datetime import datetime, timezone
+from datetime import date, datetime, time as dt_time, timezone
 try:
     import fcntl
 except ImportError:  # pragma: no cover - non-POSIX fallback
@@ -23,6 +23,10 @@ import subprocess
 import sys
 import threading
 import time
+try:
+    import tomllib
+except ImportError:  # pragma: no cover - Python < 3.11 fallback
+    tomllib = None  # type: ignore[assignment]
 from typing import Any, Dict, List, Optional, Tuple
 import urllib.parse
 import uuid
@@ -373,6 +377,67 @@ def parse_toml_scalar(raw_val: str) -> Optional[Any]:
     return comment_split or None
 
 
+def _json_safe_toml_value(val: Any) -> Any:
+    if isinstance(val, (datetime, date, dt_time)):
+        return val.isoformat()
+    if isinstance(val, list):
+        return [_json_safe_toml_value(item) for item in val]
+    if isinstance(val, dict):
+        return {str(k): _json_safe_toml_value(v) for k, v in val.items()}
+    return val
+
+
+def _toml_bracket_delta(line: str) -> int:
+    """Count net square-bracket depth outside quotes and comments for fallback scanning."""
+    depth = 0
+    in_quote: Optional[str] = None
+    escaped = False
+    for ch in line:
+        if in_quote is not None:
+            if escaped:
+                escaped = False
+            elif in_quote == '"' and ch == "\\":
+                escaped = True
+            elif ch == in_quote:
+                in_quote = None
+            continue
+        if ch == "#":
+            break
+        if ch in ('"', "'"):
+            in_quote = ch
+        elif ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+    return depth
+
+
+def _parse_toml_top_level_fallback(raw_text: str) -> Dict[str, Any]:
+    top_level: Dict[str, Any] = {}
+    array_depth = 0
+    for raw_line in raw_text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if array_depth > 0:
+            array_depth = max(0, array_depth + _toml_bracket_delta(line))
+            continue
+        if line.startswith("["):
+            break
+        m = re.match(r"^([A-Za-z0-9_-]+)\s*=\s*(.+)$", line)
+        if not m:
+            continue
+        key = m.group(1)
+        raw_val = m.group(2).strip()
+        if raw_val.startswith("["):
+            array_depth = max(0, _toml_bracket_delta(raw_val))
+            continue
+        val = parse_toml_scalar(raw_val)
+        if val is not None:
+            top_level[key] = val
+    return top_level
+
+
 def read_codex_config_defaults(home: Path) -> Dict[str, Any]:
     codex_home_raw = os.environ.get("CODEX_HOME", "").strip()
     codex_home = expand_path(codex_home_raw, home) if codex_home_raw else (home / ".codex")
@@ -382,19 +447,20 @@ def read_codex_config_defaults(home: Path) -> Dict[str, Any]:
 
     if exists:
         try:
-            for raw_line in cfg_path.read_text(encoding="utf-8", errors="replace").splitlines():
-                line = raw_line.strip()
-                if not line or line.startswith("#"):
-                    continue
-                if line.startswith("["):
-                    break
-                m = re.match(r"^([A-Za-z0-9_-]+)\s*=\s*(.+)$", line)
-                if not m:
-                    continue
-                key = m.group(1)
-                val = parse_toml_scalar(m.group(2))
-                if val is not None:
-                    top_level[key] = val
+            raw_text = cfg_path.read_text(encoding="utf-8", errors="replace")
+            parsed_with_tomllib = False
+            if tomllib is not None:
+                try:
+                    doc = tomllib.loads(raw_text)
+                    if isinstance(doc, dict):
+                        for key, val in doc.items():
+                            if not isinstance(val, dict):
+                                top_level[key] = _json_safe_toml_value(val)
+                        parsed_with_tomllib = True
+                except ValueError:
+                    parsed_with_tomllib = False
+            if not parsed_with_tomllib:
+                top_level = _parse_toml_top_level_fallback(raw_text)
         except OSError:
             pass
 
@@ -410,6 +476,23 @@ def read_codex_config_defaults(home: Path) -> Dict[str, Any]:
         "approval_policy": top_level.get("approval_policy") if isinstance(top_level.get("approval_policy"), str) else None,
         "top_level": top_level,
     }
+
+
+def resolve_max_inline_bytes(cli_value: Optional[int]) -> int:
+    if cli_value is not None:
+        if cli_value <= 0:
+            raise ValueError("--max-inline-bytes must be > 0.")
+        return cli_value
+    env_raw = os.environ.get("CODEX_DELEGATE_MAX_INLINE_BYTES", "").strip()
+    if env_raw:
+        try:
+            parsed = int(env_raw)
+        except ValueError as exc:
+            raise ValueError("CODEX_DELEGATE_MAX_INLINE_BYTES must be a positive integer (> 0).") from exc
+        if parsed <= 0:
+            raise ValueError("CODEX_DELEGATE_MAX_INLINE_BYTES must be a positive integer (> 0).")
+        return parsed
+    return DEFAULT_MAX_INLINE_BYTES
 
 
 def resolve_cache_dir(cli_cache_dir: Optional[str], home: Path) -> Path:
@@ -2011,9 +2094,10 @@ def execute_codex_run(args: argparse.Namespace) -> int:
         sys.stderr.write(f"Error: {exc}\n")
         return 2
 
-    max_inline_bytes = getattr(args, "max_inline_bytes", DEFAULT_MAX_INLINE_BYTES)
-    if max_inline_bytes <= 0:
-        sys.stderr.write("Error: --max-inline-bytes must be > 0.\n")
+    try:
+        max_inline_bytes = resolve_max_inline_bytes(getattr(args, "max_inline_bytes", None))
+    except ValueError as exc:
+        sys.stderr.write(f"Error: {exc}\n")
         return 2
 
     timeout_seconds = getattr(args, "timeout", None)
@@ -2902,7 +2986,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-inline-bytes",
         type=int,
         default=argparse.SUPPRESS,
-        help="Maximum response bytes returned inline before head/tail truncation (default: 8192).",
+        help="Maximum response bytes returned inline before head/tail truncation (default: $CODEX_DELEGATE_MAX_INLINE_BYTES or 8192).",
     )
 
     parser = argparse.ArgumentParser(
